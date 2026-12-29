@@ -1,6 +1,11 @@
 (function () {
-  const CHARLIE_PREFS_KEY = "mi_agenda_charlie_prefs_v1";
+  const CHARLIE_PREFS_KEY = "mi_agenda_charlie_prefs_v2";
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  const MODOS_ENVIO = [
+    { id: "manual", label: "Envío: Manual", ms: 0 },
+    { id: "4s", label: "Auto: 4 s", ms: 4000 },
+    { id: "6s", label: "Auto: 6 s", ms: 6000 }
+  ];
   const DIAS_MAP = {
     domingo: 0,
     lunes: 1,
@@ -11,26 +16,36 @@
     sabado: 6
   };
 
-  let prefs = { vozSalida: true };
+  let prefs = { vozSalida: true, modoEnvio: "manual" };
   try {
     const raw = localStorage.getItem(CHARLIE_PREFS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (typeof parsed.vozSalida === "boolean") prefs.vozSalida = parsed.vozSalida;
+      if (MODOS_ENVIO.some((m) => m.id === parsed.modoEnvio)) prefs.modoEnvio = parsed.modoEnvio;
     }
   } catch {
-    prefs = { vozSalida: true };
+    prefs = { vozSalida: true, modoEnvio: "manual" };
   }
 
-  let panelAbierto = false;
-  let grabandoUnico = false;
-  let escuchaContinua = false;
+  let abierto = false;
+  let sesionVoz = false;
+  let micSilenciado = false;
   let hablando = false;
-  let recUnico = null;
-  let recContinuo = null;
+  let captando = false;
+  let rec = null;
+  let borradorBase = "";
+  let finalesSesion = "";
+  let parcialSesion = "";
   let timerReinicio = null;
+  let timerCaptando = null;
+  let timerCountdown = null;
+  let timerStream = null;
   let timerHabla = null;
+  let timerReciclarEdicion = null;
   let vocesCargadas = [];
+  let enviando = false;
+  let ultimoInicioMs = 0;
 
   function guardarPrefs() {
     try {
@@ -38,6 +53,10 @@
     } catch {
       return;
     }
+  }
+
+  function modoActual() {
+    return MODOS_ENVIO.find((m) => m.id === prefs.modoEnvio) || MODOS_ENVIO[0];
   }
 
   function crearSvg(paths, viewBox) {
@@ -130,7 +149,7 @@
     if (/\b(trabajo|cliente|reunion|oficina|jefe|entrega|factura|presupuesto|sueldo)\b/.test(norm)) {
       return "Trabajo";
     }
-    if (/\b(proyecto|app|pagina|web|github|codigo|program|disen|blender|sistema|vitz|asistente)\b/.test(norm)) {
+    if (/\b(proyecto|app|pagina|web|github|codigo|program|disen|blender|sistema|asistente)\b/.test(norm)) {
       return "Proyecto";
     }
     if (/\b(cama|pieza|cuarto|limpi|bano|casa|cocin|gym|gimnasio|ejercicio|correr|futbol|medico|dentista|comprar|compras|ropa|dormir|lavar|patio)\b/.test(norm)) {
@@ -347,25 +366,70 @@
     const sinWake = limpiarWakeWord(entradaOriginal);
     if (!sinWake) {
       return {
-        texto: "Acá estoy. Decime qué tarea, proyecto o nota querés que arme.",
+        texto: "Acá estoy. Hablame con calma, no se va a cortar ni enviar hasta que vos quieras.",
         acciones: []
       };
     }
 
     const normTotal = quitarTildes(sinWake).toLowerCase();
 
+    if (/^(?:hola|buenas|hey|che|ola|que\s+tal|como\s+estas|todo\s+bien|buen\s+dia|buenas\s+tardes|buenas\s+noches)[!?. ,]*$/.test(normTotal)) {
+      return {
+        texto: "Hola, acá estoy. Contame qué querés organizar hoy: una tarea, un proyecto o una nota.",
+        acciones: []
+      };
+    }
+
+    if (/\b(me\s+escuchas|probando|prueba\s+de\s+voz|funciona|charla\s+continua)\b/.test(normTotal) && !/\b(tarea|nota|proyecto|avance)\b/.test(normTotal)) {
+      return {
+        texto: "Sí, te escucho perfecto. Podés hacer pausas tranquilo mientras pensás; cuando termines tocás Enviar o activás Auto 4 segundos arriba.",
+        acciones: []
+      };
+    }
+
+    if (/\b(gracias|muchas\s+gracias|genial|buenisimo|joya|excelente)\b/.test(normTotal) && normTotal.split(/\s+/).length <= 5) {
+      return {
+        texto: "De nada. Decime si querés sumar algo más.",
+        acciones: []
+      };
+    }
+
+    if (/\b(dame\s+una\s+idea|sugerencia|con\s+que\s+arranco|por\s+donde\s+empiezo|que\s+me\s+recomendas)\b/.test(normTotal)) {
+      const pend = obtenerTareasDia(hoyClave).filter((t) => !estaHecha(t.id, hoyClave));
+      if (pend.length > 0) {
+        return {
+          texto: `Te tiro una concreta para arrancar ahora: «${pend[0].texto}» (${pend[0].hora}). Si la sacás de encima primero, te queda el resto del día más liviano. ¿Querés que te deje una nota o la marcamos después?`,
+          acciones: [{ label: "Ver Hoy", fn: () => { fechaSeleccionada = hoyClave; cambiarVista("hoy"); cerrarOverlay(); } }]
+        };
+      }
+      const activos = datos.elaborados.filter((e) => !e.completado);
+      if (activos.length > 0) {
+        return {
+          texto: `Hoy no tenés tareas pendientes, así que te sugiero avanzar 20 minutos con tu proyecto «${activos[0].texto}». ¿Querés que te cree una tarea rápida para eso?`,
+          acciones: []
+        };
+      }
+      return {
+        texto: "Arranquemos simple: definí una sola tarea clave para hoy y te la agendo con horario. ¿Con qué querés empezar?",
+        acciones: []
+      };
+    }
+
     if (/\b(abr[ií]|mostrar|ver|ir\s+a)\s+(el\s+)?calendario\b/.test(normTotal)) {
       cambiarVista("calendario");
-      return { texto: "Listo, abrí la vista de Calendario.", acciones: [] };
+      cerrarOverlay();
+      return { texto: "Listo, te abrí el Calendario.", acciones: [] };
     }
     if (/\b(abr[ií]|mostrar|ver|ir\s+a)\s+(el\s+)?historial\b/.test(normTotal)) {
       cambiarVista("historial");
-      return { texto: "Listo, abrí el Historial.", acciones: [] };
+      cerrarOverlay();
+      return { texto: "Listo, te abrí el Historial.", acciones: [] };
     }
     if (/\b(abr[ií]|mostrar|ver|ir\s+a)\s+(la\s+vista\s+de\s+)?hoy\b/.test(normTotal)) {
       fechaSeleccionada = hoyClave;
       cambiarVista("hoy");
-      return { texto: "Listo, volviste a la vista de Hoy.", acciones: [] };
+      cerrarOverlay();
+      return { texto: "Listo, volvimos a la vista de Hoy.", acciones: [] };
     }
 
     if (/\b(que\s+tengo|mis\s+tareas|resumen|pendientes|cuantas\s+tareas)\b/.test(normTotal)) {
@@ -379,7 +443,7 @@
 
       if (tareas.length === 0 && !nota && elab.length === 0) {
         return {
-          texto: `Para ${etiqueta} no tenés tareas, proyectos ni notas cargadas todavía.`,
+          texto: `Para ${etiqueta} todavía no tenés nada cargado. Si querés decime una tarea o nota y la armo al toque.`,
           acciones: []
         };
       }
@@ -389,7 +453,7 @@
         const nombres = pend.slice(0, 4).map((t) => `• ${t.hora} — ${t.texto}`).join("\n");
         partes.push(`Para ${etiqueta} tenés ${pend.length} pendiente${pend.length === 1 ? "" : "s"} de ${tareas.length}:\n${nombres || "Todas completadas."}`);
       }
-      if (elab.length > 0) partes.push(`Proyectos o avances vinculados: ${elab.length}.`);
+      if (elab.length > 0) partes.push(`Avances o proyectos vinculados: ${elab.length}.`);
       if (nota) partes.push("Además ya tenés una nota guardada para ese día.");
 
       return {
@@ -402,6 +466,7 @@
             fechaSeleccionada = hoyClave;
             cambiarVista("hoy");
           }
+          cerrarOverlay();
         } }]
       };
     }
@@ -427,7 +492,7 @@
 
       if (!mejor || mejorScore === 0) {
         return {
-          texto: "No encontré una tarea con ese nombre en el día de hoy.",
+          texto: "No encontré una tarea con ese nombre para hoy. Probá decirme el nombre exacto o preguntame qué tenés hoy.",
           acciones: []
         };
       }
@@ -436,7 +501,7 @@
         alternarHecha(mejor.id, hoyClave);
       }
       return {
-        texto: `Marqué como hecha «${mejor.texto}».`,
+        texto: `Hecho, marqué «${mejor.texto}» como completada.`,
         acciones: []
       };
     }
@@ -451,7 +516,7 @@
         .replace(/^(?:quiero\s+que\s+(?:me\s+)?)?(?:anot[aá]|agreg[aá]|pon[eé]|escrib[ií]|guard[aá]|dej[aá])?\s*(?:en\s+(?:las?\s+)?notas?|una?\s+nota|nota)\s*(?:que\s+|diciendo\s+que\s+|:\s*)?/i, "")
         .trim();
       if (!rawNota) {
-        return { texto: "Decime qué texto querés guardar en la nota.", acciones: [] };
+        return { texto: "Decime qué querés dejar escrito en la nota.", acciones: [] };
       }
       const resNota = guardarNotaElaborada(rawNota, "", f.inicio);
       guardarDatos();
@@ -460,8 +525,8 @@
         ? "hoy y mañana"
         : resNota.guardoManana ? "mañana" : formatearFechaCorta(f.inicio);
       return {
-        texto: `Guardé la nota elaborada en ${donde}.`,
-        acciones: [{ label: "Ver Hoy", fn: () => { fechaSeleccionada = hoyClave; cambiarVista("hoy"); } }]
+        texto: `Listo, guardé la nota elaborada en ${donde}.`,
+        acciones: [{ label: "Ver Hoy", fn: () => { fechaSeleccionada = hoyClave; cambiarVista("hoy"); cerrarOverlay(); } }]
       };
     }
 
@@ -479,7 +544,7 @@
       const fechas = extraerFechasYRecurrencia(cuerpo);
       const titulo = limpiarTitulo(fechas.texto, true);
       if (!titulo) {
-        return { texto: "Decime el nombre del proyecto o avance que querés registrar.", acciones: [] };
+        return { texto: "Decime cómo querés llamar al proyecto o avance.", acciones: [] };
       }
 
       const tipo = detectarTipoProyecto(`${titulo} ${detalleExtra}`);
@@ -509,7 +574,7 @@
       ].join(" ");
       return {
         texto: nota ? `${resp}\nTambién guardé tu observación en las notas.` : resp,
-        acciones: [{ label: "Ver en Hoy", fn: () => { fechaSeleccionada = fechas.inicio; cambiarVista("hoy"); } }]
+        acciones: [{ label: "Ver en Hoy", fn: () => { fechaSeleccionada = fechas.inicio; cambiarVista("hoy"); cerrarOverlay(); } }]
       };
     }
 
@@ -528,7 +593,7 @@
       }
 
       if (!titulo) {
-        return { texto: "No alcancé a captar el nombre de la tarea. Probá decir por ejemplo: «creá una tarea para mañana estudiar física».", acciones: [] };
+        return { texto: "No alcancé a captar el nombre de la tarea. Decime algo como «creá una tarea para mañana estudiar».", acciones: [] };
       }
 
       const categoria = detectarCategoria(titulo);
@@ -546,11 +611,11 @@
       if (nota) {
         const resNota = guardarNotaElaborada(nota, titulo, fechas.inicio);
         if (resNota.guardoHoy && resNota.guardoManana) {
-          notaResumen = `\nNotas: guardé la observación inicial en ${formatearFechaCorta(fechas.inicio)} y el seguimiento en ${formatearFechaCorta(sumarDias(fechas.inicio, 1))}.`;
+          notaResumen = `\nNotas: dejé la observación inicial en ${formatearFechaCorta(fechas.inicio)} y el seguimiento en ${formatearFechaCorta(sumarDias(fechas.inicio, 1))}.`;
         } else if (resNota.guardoManana) {
-          notaResumen = `\nNotas: guardé el seguimiento en ${formatearFechaCorta(sumarDias(fechas.inicio, 1))}.`;
+          notaResumen = `\nNotas: dejé el seguimiento en ${formatearFechaCorta(sumarDias(fechas.inicio, 1))}.`;
         } else if (resNota.guardoHoy) {
-          notaResumen = `\nNotas: guardé tu nota elaborada en ${formatearFechaCorta(fechas.inicio)}.`;
+          notaResumen = `\nNotas: guardé la nota elaborada en ${formatearFechaCorta(fechas.inicio)}.`;
         }
       }
 
@@ -562,16 +627,16 @@
       else if (fechas.modo === "rango") alcance = `del ${formatearFechaCorta(fechas.inicio)} al ${formatearFechaCorta(fechas.fin)}`;
 
       return {
-        texto: `Listo, creé la tarea «${titulo}» (${categoria}) para ${alcance} a las ${conHora.hora}.${notaResumen}`,
+        texto: `Listo, creé la tarea «${titulo}» (${categoria}) para ${alcance} a las ${conHora.hora}.${notaResumen}\n¿Querés agregar algo más o lo dejamos así?`,
         acciones: [
-          { label: "Ver Hoy", fn: () => { fechaSeleccionada = fechas.inicio; cambiarVista("hoy"); } },
-          { label: "Ver calendario", fn: () => { inspFecha = fechas.inicio; cambiarVista("calendario"); } }
+          { label: "Ver Hoy", fn: () => { fechaSeleccionada = fechas.inicio; cambiarVista("hoy"); cerrarOverlay(); } },
+          { label: "Ver calendario", fn: () => { inspFecha = fechas.inicio; cambiarVista("calendario"); cerrarOverlay(); } }
         ]
       };
     }
 
     return {
-      texto: "Te escucho. Podés pedirme que cree una tarea (incluso para todos los días), un proyecto o avance, que anote una mejora en notas o que te diga qué tenés hoy.",
+      texto: "Te sigo escuchando. Decime si querés crear una tarea (también para todos los días), registrar un proyecto, anotar algo o pedirme una idea concreta para arrancar.",
       acciones: []
     };
   }
@@ -586,6 +651,18 @@
     window.speechSynthesis.onvoiceschanged = cargarVoces;
   }
 
+  function detenerHabla() {
+    clearTimeout(timerHabla);
+    hablando = false;
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        return;
+      }
+    }
+  }
+
   function hablar(texto, onFin) {
     if (!prefs.vozSalida || !("speechSynthesis" in window)) {
       if (onFin) onFin();
@@ -595,23 +672,17 @@
     const limpio = String(texto || "")
       .replace(/[«»•]/g, "")
       .replace(/\n+/g, ". ")
-      .slice(0, 380);
+      .slice(0, 420);
 
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      if (onFin) onFin();
-      return;
-    }
-
+    detenerHabla();
     hablando = true;
-    detenerContinuoTemporal();
-    actualizarEstadoUi();
+    detenerReconocimiento(true);
+    actualizarUi();
 
     const utter = new SpeechSynthesisUtterance(limpio);
     utter.lang = "es-ES";
     utter.rate = 1.03;
-    const voz = vocesCargadas.find((v) => /^es-(AR|PY|UY|MX|US|419)/i.test(v.lang)) ||
+    const voz = vocesCargadas.find((v) => /^es-(PY|AR|UY|MX|US|419)/i.test(v.lang)) ||
       vocesCargadas.find((v) => /^es/i.test(v.lang));
     if (voz) utter.voice = voz;
 
@@ -621,14 +692,16 @@
       cerrado = true;
       clearTimeout(timerHabla);
       hablando = false;
-      actualizarEstadoUi();
-      if (escuchaContinua) programarReinicioContinuo(350);
+      actualizarUi();
+      if (abierto && sesionVoz && !micSilenciado) {
+        programarReinicio(260);
+      }
       if (onFin) onFin();
     };
 
     utter.onend = finalizar;
     utter.onerror = finalizar;
-    timerHabla = setTimeout(finalizar, Math.min(18000, Math.max(4000, limpio.length * 80)));
+    timerHabla = setTimeout(finalizar, Math.min(20000, Math.max(4000, limpio.length * 78)));
     window.speechSynthesis.speak(utter);
   }
 
@@ -636,7 +709,7 @@
   fab.type = "button";
   fab.id = "charlie-fab";
   fab.className = "charlie-fab";
-  fab.setAttribute("aria-label", "Abrir asistente Charlie");
+  fab.setAttribute("aria-label", "Abrir Charlie");
 
   const fabOrb = document.createElement("span");
   fabOrb.className = "charlie-fab-orb";
@@ -645,362 +718,577 @@
     { tag: "path", attrs: { d: "M19 10v2a7 7 0 0 1-14 0v-2" } },
     { tag: "line", attrs: { x1: "12", y1: "19", x2: "12", y2: "22" } }
   ]));
-
   const fabLabel = document.createElement("span");
   fabLabel.className = "charlie-fab-label";
   fabLabel.textContent = "Charlie";
   fab.append(fabOrb, fabLabel);
 
-  const panel = document.createElement("aside");
-  panel.id = "charlie-panel";
-  panel.className = "charlie-panel";
-  panel.hidden = true;
+  const overlay = document.createElement("div");
+  overlay.id = "charlie-overlay";
+  overlay.className = "charlie-overlay";
+  overlay.hidden = true;
+
+  const stage = document.createElement("div");
+  stage.className = "charlie-stage";
+  stage.setAttribute("role", "dialog");
+  stage.setAttribute("aria-modal", "true");
+  stage.setAttribute("aria-label", "Asistente Charlie");
 
   const head = document.createElement("div");
   head.className = "charlie-head";
 
-  const identity = document.createElement("div");
-  identity.className = "charlie-identity";
-  const orb = document.createElement("span");
-  orb.className = "charlie-orb";
-  orb.textContent = "C";
-  const titleWrap = document.createElement("div");
-  titleWrap.className = "charlie-title-wrap";
+  const headLeft = document.createElement("div");
+  headLeft.className = "charlie-head-left";
+  const badgeDot = document.createElement("span");
+  badgeDot.className = "charlie-badge-dot";
+  const headTitleWrap = document.createElement("div");
+  headTitleWrap.className = "charlie-head-title";
   const titleEl = document.createElement("strong");
   titleEl.textContent = "Charlie";
   const statusEl = document.createElement("span");
   statusEl.className = "charlie-status";
-  statusEl.textContent = "Listo para escuchar";
-  titleWrap.append(titleEl, statusEl);
-  identity.append(orb, titleWrap);
+  headTitleWrap.append(titleEl, statusEl);
+  headLeft.append(badgeDot, headTitleWrap);
 
   const headActions = document.createElement("div");
   headActions.className = "charlie-head-actions";
 
-  const btnWake = document.createElement("button");
-  btnWake.type = "button";
-  btnWake.className = "charlie-icon-btn";
-  btnWake.title = "Escucha continua";
-  btnWake.textContent = "Oír";
+  const btnModoEnvio = document.createElement("button");
+  btnModoEnvio.type = "button";
+  btnModoEnvio.className = "charlie-pill-btn";
+  btnModoEnvio.title = "Cambiar entre envío manual o automático por pausa";
 
   const btnVoz = document.createElement("button");
   btnVoz.type = "button";
-  btnVoz.className = `charlie-icon-btn${prefs.vozSalida ? " activo" : ""}`;
-  btnVoz.setAttribute("aria-label", "Activar o silenciar voz");
+  btnVoz.className = "charlie-pill-btn";
+  btnVoz.setAttribute("aria-label", "Activar o silenciar voz de Charlie");
   btnVoz.appendChild(crearSvg([
     { tag: "polygon", attrs: { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" } },
     { tag: "path", attrs: { d: "M15.54 8.46a5 5 0 0 1 0 7.07" } }
   ]));
+  const vozLabel = document.createElement("span");
+  vozLabel.textContent = "Voz";
+  btnVoz.appendChild(vozLabel);
 
   const btnCerrar = document.createElement("button");
   btnCerrar.type = "button";
-  btnCerrar.className = "charlie-icon-btn";
+  btnCerrar.className = "charlie-close-btn";
   btnCerrar.setAttribute("aria-label", "Cerrar Charlie");
   btnCerrar.textContent = "×";
 
-  headActions.append(btnWake, btnVoz, btnCerrar);
-  head.append(identity, headActions);
+  headActions.append(btnModoEnvio, btnVoz, btnCerrar);
+  head.append(headLeft, headActions);
 
   const messagesBox = document.createElement("div");
   messagesBox.className = "charlie-messages";
 
+  const orbZone = document.createElement("div");
+  orbZone.className = "charlie-orb-zone";
+  const orbBtn = document.createElement("button");
+  orbBtn.type = "button";
+  orbBtn.className = "charlie-orb-btn";
+  orbBtn.setAttribute("aria-label", "Activar, pausar o interrumpir voz");
+  const orbHalo = document.createElement("span");
+  orbHalo.className = "charlie-orb-halo";
+  const orbCore = document.createElement("span");
+  orbCore.className = "charlie-orb-core";
+  orbBtn.append(orbHalo, orbCore);
+  const orbHint = document.createElement("span");
+  orbHint.className = "charlie-orb-hint";
+  orbZone.append(orbBtn, orbHint);
+
+  const composerWrap = document.createElement("div");
+  composerWrap.className = "charlie-composer-wrap";
+
+  const countdown = document.createElement("div");
+  countdown.className = "charlie-countdown";
+  const countdownFill = document.createElement("span");
+  countdownFill.className = "charlie-countdown-fill";
+  countdown.appendChild(countdownFill);
+
   const quickRow = document.createElement("div");
   quickRow.className = "charlie-quick-row";
-  const sugerencias = [
-    "¿Qué tengo hoy?",
-    "Abrir calendario",
-    "Ver historial"
-  ];
-  for (const s of sugerencias) {
+  for (const s of ["¿Qué tengo hoy?", "Dame una idea", "Abrir calendario", "Ver historial"]) {
     const qb = document.createElement("button");
     qb.type = "button";
     qb.className = "charlie-quick-btn";
     qb.textContent = s;
-    qb.addEventListener("click", () => enviarComando(s));
+    qb.addEventListener("click", () => enviarMensaje(s));
     quickRow.appendChild(qb);
   }
 
   const form = document.createElement("form");
-  form.className = "charlie-form";
+  form.className = "charlie-bar";
+
+  const btnClear = document.createElement("button");
+  btnClear.type = "button";
+  btnClear.className = "charlie-icon-circle clear";
+  btnClear.setAttribute("aria-label", "Borrar texto");
+  btnClear.title = "Borrar borrador";
+  btnClear.appendChild(crearSvg([
+    { tag: "path", attrs: { d: "M3 6h18" } },
+    { tag: "path", attrs: { d: "M8 6V4h8v2" } },
+    { tag: "path", attrs: { d: "M19 6l-1 14H6L5 6" } }
+  ]));
+
+  const input = document.createElement("textarea");
+  input.className = "charlie-input";
+  input.rows = 1;
+  input.placeholder = "Escribí o hablá con calma con Charlie...";
+
+  const barActions = document.createElement("div");
+  barActions.className = "charlie-bar-actions";
 
   const btnMic = document.createElement("button");
   btnMic.type = "button";
-  btnMic.className = "charlie-mic-btn";
-  btnMic.setAttribute("aria-label", "Hablar con Charlie");
-  btnMic.appendChild(crearSvg([
-    { tag: "path", attrs: { d: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" } },
-    { tag: "path", attrs: { d: "M19 10v2a7 7 0 0 1-14 0v-2" } },
-    { tag: "line", attrs: { x1: "12", y1: "19", x2: "12", y2: "22" } }
-  ]));
-
-  const input = document.createElement("input");
-  input.type = "text";
-  input.className = "charlie-input";
-  input.placeholder = "Escribile o hablale a Charlie...";
-  input.autocomplete = "off";
+  btnMic.className = "charlie-icon-circle";
+  btnMic.setAttribute("aria-label", "Activar o silenciar micrófono");
+  btnMic.title = "Activar o silenciar micrófono";
 
   const btnSend = document.createElement("button");
   btnSend.type = "submit";
-  btnSend.className = "charlie-send-btn";
+  btnSend.className = "charlie-icon-circle send";
   btnSend.setAttribute("aria-label", "Enviar mensaje");
+  btnSend.title = "Enviar ahora";
   btnSend.appendChild(crearSvg([
-    { tag: "path", attrs: { d: "m22 2-7 20-4-9-9-4Z" } },
-    { tag: "path", attrs: { d: "M22 2 11 13" } }
+    { tag: "path", attrs: { d: "M12 19V5" } },
+    { tag: "path", attrs: { d: "m6 11 6-6 6 6" } }
   ]));
 
-  form.append(btnMic, input, btnSend);
-  panel.append(head, messagesBox, quickRow, form);
-  document.body.append(fab, panel);
+  barActions.append(btnMic, btnSend);
+  form.append(btnClear, input, barActions);
+  composerWrap.append(countdown, quickRow, form);
+  stage.append(head, messagesBox, orbZone, composerWrap);
+  overlay.appendChild(stage);
+  document.body.append(fab, overlay);
 
-  function actualizarEstadoUi() {
-    fab.classList.toggle("escuchando", grabandoUnico || escuchaContinua);
-    orb.classList.toggle("activo", grabandoUnico || escuchaContinua || hablando);
-    btnMic.classList.toggle("grabando", grabandoUnico);
-    btnWake.classList.toggle("activo", escuchaContinua);
+  function renderIconoMic() {
+    btnMic.replaceChildren();
+    if (sesionVoz && !micSilenciado) {
+      btnMic.appendChild(crearSvg([
+        { tag: "path", attrs: { d: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" } },
+        { tag: "path", attrs: { d: "M19 10v2a7 7 0 0 1-14 0v-2" } },
+        { tag: "line", attrs: { x1: "12", y1: "19", x2: "12", y2: "22" } }
+      ]));
+    } else {
+      btnMic.appendChild(crearSvg([
+        { tag: "line", attrs: { x1: "2", y1: "2", x2: "22", y2: "22" } },
+        { tag: "path", attrs: { d: "M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" } },
+        { tag: "path", attrs: { d: "M5 10v2a7 7 0 0 0 12 5" } },
+        { tag: "path", attrs: { d: "M15 9.34V5a3 3 0 0 0-5.68-1.33" } },
+        { tag: "path", attrs: { d: "M9 9v3a3 3 0 0 0 5.12 2.12" } },
+        { tag: "line", attrs: { x1: "12", y1: "19", x2: "12", y2: "22" } }
+      ]));
+    }
+  }
+
+  function autoAjustarAltura() {
+    input.style.height = "auto";
+    input.style.height = `${Math.min(118, Math.max(38, input.scrollHeight))}px`;
+  }
+
+  function actualizarUi() {
+    const escuchando = sesionVoz && !micSilenciado && !hablando;
+    const tieneTexto = Boolean(input.value.trim());
+    const modo = modoActual();
+
+    fab.classList.toggle("activo", abierto && (escuchando || hablando));
+    badgeDot.className = `charlie-badge-dot ${hablando ? "hablando" : escuchando ? "escuchando" : micSilenciado ? "silenciado" : ""}`.trim();
+    orbBtn.className = `charlie-orb-btn ${hablando ? "hablando" : escuchando ? "escuchando" : "silenciado"}${captando && escuchando ? " captando" : ""}`;
+
+    btnMic.classList.toggle("mic-on", sesionVoz && !micSilenciado);
+    btnMic.classList.toggle("mic-off", sesionVoz && micSilenciado);
+    renderIconoMic();
+
+    btnClear.disabled = !tieneTexto;
+    btnSend.disabled = !tieneTexto;
+
+    btnModoEnvio.textContent = modo.label;
+    btnModoEnvio.classList.toggle("activo", modo.ms > 0);
     btnVoz.classList.toggle("activo", prefs.vozSalida);
 
-    if (hablando) statusEl.textContent = "Hablando...";
-    else if (grabandoUnico) statusEl.textContent = "Escuchando tu orden...";
-    else if (escuchaContinua) statusEl.textContent = "Esperando «Charlie»...";
-    else statusEl.textContent = SpeechRec ? "Listo para escuchar" : "Modo texto activo";
-  }
-
-  function agregarBurbuja(autor, texto, acciones) {
-    const bubble = document.createElement("div");
-    bubble.className = `charlie-msg ${autor}`;
-    const copy = document.createElement("div");
-    copy.textContent = texto;
-    bubble.appendChild(copy);
-
-    if (Array.isArray(acciones) && acciones.length > 0) {
-      const row = document.createElement("div");
-      row.className = "charlie-msg-actions";
-      for (const ac of acciones) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "charlie-chip-btn";
-        b.textContent = ac.label;
-        b.addEventListener("click", ac.fn);
-        row.appendChild(b);
-      }
-      bubble.appendChild(row);
+    if (hablando) {
+      statusEl.textContent = "Hablando...";
+      orbHint.textContent = "Tocá el orbe si querés interrumpirme y hablar.";
+    } else if (!SpeechRec) {
+      statusEl.textContent = "Modo texto activo";
+      orbHint.textContent = "Para voz continua usá Chrome o Edge.";
+    } else if (escuchando) {
+      statusEl.textContent = modo.ms > 0 ? `Escucha continua (${modo.label})` : "Escucha continua (no se envía solo)";
+      orbHint.textContent = tieneTexto
+        ? (modo.ms > 0 ? "Seguí hablando o esperá la barra para enviar." : "Podés pausar tranquilo. Tocá ↑ cuando termines.")
+        : "Te escucho. Hablá con calma y hacé las pausas que necesites.";
+    } else if (sesionVoz && micSilenciado) {
+      statusEl.textContent = "Micrófono silenciado";
+      orbHint.textContent = "Micrófono en pausa. Tocá el orbe para seguir hablando.";
+    } else {
+      statusEl.textContent = "Listo para conversar";
+      orbHint.textContent = "Tocá el orbe o el micrófono para iniciar la charla continua.";
     }
-
-    messagesBox.appendChild(bubble);
-    messagesBox.scrollTop = messagesBox.scrollHeight;
   }
 
-  function abrirPanel() {
-    panelAbierto = true;
-    panel.hidden = false;
-    input.focus();
+  function cancelarCountdown() {
+    clearTimeout(timerCountdown);
+    timerCountdown = null;
+    countdown.classList.remove("activo");
+    countdownFill.style.transition = "none";
+    countdownFill.style.transform = "scaleX(0)";
   }
 
-  function cerrarPanel() {
-    panelAbierto = false;
-    panel.hidden = true;
+  function reprogramarCountdown() {
+    cancelarCountdown();
+    const modo = modoActual();
+    if (modo.ms <= 0 || !sesionVoz || micSilenciado || hablando) return;
+    if (!input.value.trim()) return;
+
+    countdown.classList.add("activo");
+    countdownFill.style.transition = "none";
+    countdownFill.style.transform = "scaleX(1)";
+    void countdownFill.offsetWidth;
+    countdownFill.style.transition = `transform ${modo.ms}ms linear`;
+    countdownFill.style.transform = "scaleX(0)";
+
+    timerCountdown = setTimeout(() => {
+      timerCountdown = null;
+      countdown.classList.remove("activo");
+      const texto = input.value.trim();
+      if (texto && sesionVoz && !micSilenciado && !hablando) {
+        enviarMensaje(texto);
+      }
+    }, modo.ms);
   }
 
-  function enviarComando(texto) {
-    const limpio = String(texto || "").trim();
-    if (!limpio) return;
-    if (typeof usuarioActivo === "undefined" || !usuarioActivo) return;
-    if (!panelAbierto) abrirPanel();
-    input.value = "";
-    agregarBurbuja("user", limpio);
-    const respuesta = procesarComando(limpio);
-    agregarBurbuja("bot", respuesta.texto, respuesta.acciones);
-    hablar(respuesta.texto);
+  function unirBorrador() {
+    return [borradorBase, finalesSesion, parcialSesion].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
   }
 
-  function detenerContinuoTemporal() {
+  function detenerReconocimiento(conservarBorrador) {
     clearTimeout(timerReinicio);
-    if (recContinuo) {
+    clearTimeout(timerCaptando);
+    clearTimeout(timerReciclarEdicion);
+    captando = false;
+
+    if (conservarBorrador) {
+      borradorBase = [borradorBase, finalesSesion].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+    }
+    finalesSesion = "";
+    parcialSesion = "";
+
+    if (rec) {
+      const instancia = rec;
+      rec = null;
+      instancia.onstart = null;
+      instancia.onresult = null;
+      instancia.onerror = null;
+      instancia.onend = null;
       try {
-        recContinuo.onend = null;
-        recContinuo.stop();
+        instancia.stop();
       } catch {
         return;
       }
-      recContinuo = null;
     }
   }
 
-  function programarReinicioContinuo(ms) {
+  function programarReinicio(ms) {
     clearTimeout(timerReinicio);
     timerReinicio = setTimeout(() => {
-      if (escuchaContinua && !grabandoUnico && !hablando) iniciarContinuo();
+      if (abierto && sesionVoz && !micSilenciado && !hablando && !rec) {
+        iniciarReconocimiento();
+      }
     }, ms);
   }
 
-  function iniciarContinuo() {
-    if (!SpeechRec || !escuchaContinua || grabandoUnico || hablando) return;
-    detenerContinuoTemporal();
+  function iniciarReconocimiento() {
+    if (!SpeechRec || !abierto || !sesionVoz || micSilenciado || hablando || rec) return;
+    ultimoInicioMs = Date.now();
 
-    const rec = new SpeechRec();
-    rec.lang = "es-AR";
-    rec.continuous = true;
-    rec.interimResults = false;
+    const instancia = new SpeechRec();
+    instancia.lang = "es-AR";
+    instancia.continuous = true;
+    instancia.interimResults = true;
+    instancia.maxAlternatives = 1;
 
-    rec.onresult = (event) => {
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const item = event.results[i];
-        if (!item.isFinal) continue;
-        const dicho = String(item[0].transcript || "").trim();
-        const norm = quitarTildes(dicho).toLowerCase();
-        const m = norm.match(/\b(?:charl(?:ie|y|i|e)|chali)\b/i);
-        if (m) {
-          const orden = dicho.slice(m.index).trim();
-          enviarComando(orden);
-        }
-      }
+    instancia.onstart = () => {
+      actualizarUi();
     };
 
-    rec.onerror = (event) => {
+    instancia.onresult = (event) => {
+      let nuevosFinales = "";
+      let nuevosParciales = "";
+      for (let i = 0; i < event.results.length; i++) {
+        const res = event.results[i];
+        const chunk = String(res[0] && res[0].transcript ? res[0].transcript : "").trim();
+        if (!chunk) continue;
+        if (res.isFinal) nuevosFinales += (nuevosFinales ? " " : "") + chunk;
+        else nuevosParciales += (nuevosParciales ? " " : "") + chunk;
+      }
+
+      finalesSesion = nuevosFinales;
+      parcialSesion = nuevosParciales;
+      input.value = unirBorrador();
+      autoAjustarAltura();
+
+      captando = true;
+      clearTimeout(timerCaptando);
+      timerCaptando = setTimeout(() => {
+        captando = false;
+        actualizarUi();
+      }, 650);
+
+      reprogramarCountdown();
+      actualizarUi();
+    };
+
+    instancia.onerror = (event) => {
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-        escuchaContinua = false;
-        detenerContinuoTemporal();
-        actualizarEstadoUi();
-        agregarBurbuja("bot", "Necesito permiso de micrófono en el navegador para poder escucharte.");
-      }
-    };
-
-    rec.onend = () => {
-      recContinuo = null;
-      if (escuchaContinua && !grabandoUnico && !hablando) {
-        programarReinicioContinuo(350);
-      }
-    };
-
-    recContinuo = rec;
-    try {
-      rec.start();
-    } catch {
-      recContinuo = null;
-    }
-    actualizarEstadoUi();
-  }
-
-  function iniciarGrabacionUnica() {
-    if (!SpeechRec) {
-      agregarBurbuja("bot", "Este navegador no admite reconocimiento de voz. Probá en Chrome o Edge, o escribime acá.");
-      return;
-    }
-
-    if (grabandoUnico && recUnico) {
-      try {
-        recUnico.stop();
-      } catch {
+        sesionVoz = false;
+        micSilenciado = true;
+        cancelarCountdown();
+        detenerReconocimiento(true);
+        agregarBurbuja("bot", "Necesito permiso de micrófono en el navegador para poder escucharte. Revisá el ícono del candado arriba en la dirección.");
+        actualizarUi();
         return;
       }
+      if (event.error === "audio-capture") {
+        sesionVoz = false;
+        micSilenciado = true;
+        cancelarCountdown();
+        detenerReconocimiento(true);
+        agregarBurbuja("bot", "No detecté ningún micrófono conectado o disponible.");
+        actualizarUi();
+      }
+    };
+
+    instancia.onend = () => {
+      if (rec === instancia) rec = null;
+      borradorBase = [borradorBase, finalesSesion].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+      finalesSesion = "";
+      parcialSesion = "";
+      captando = false;
+
+      if (abierto && sesionVoz && !micSilenciado && !hablando) {
+        const duroPoco = Date.now() - ultimoInicioMs < 900;
+        programarReinicio(duroPoco ? 700 : 180);
+      }
+      actualizarUi();
+    };
+
+    rec = instancia;
+    try {
+      instancia.start();
+    } catch {
+      rec = null;
+      programarReinicio(600);
+    }
+    actualizarUi();
+  }
+
+  function agregarBurbuja(autor, texto, acciones, stream) {
+    const bubble = document.createElement("div");
+    bubble.className = `charlie-msg ${autor}`;
+    const copy = document.createElement("div");
+    bubble.appendChild(copy);
+    messagesBox.appendChild(bubble);
+
+    const mostrarAcciones = () => {
+      if (Array.isArray(acciones) && acciones.length > 0) {
+        const row = document.createElement("div");
+        row.className = "charlie-msg-actions";
+        for (const ac of acciones) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "charlie-chip-btn";
+          b.textContent = ac.label;
+          b.addEventListener("click", ac.fn);
+          row.appendChild(b);
+        }
+        bubble.appendChild(row);
+      }
+      messagesBox.scrollTop = messagesBox.scrollHeight;
+    };
+
+    if (!stream || !texto) {
+      copy.textContent = texto;
+      mostrarAcciones();
       return;
     }
 
-    if ("speechSynthesis" in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        hablando = false;
+    clearInterval(timerStream);
+    const palabras = String(texto).split(" ");
+    let idx = 0;
+    timerStream = setInterval(() => {
+      const paso = palabras.length > 28 ? 2 : 1;
+      idx = Math.min(palabras.length, idx + paso);
+      copy.textContent = palabras.slice(0, idx).join(" ");
+      messagesBox.scrollTop = messagesBox.scrollHeight;
+      if (idx >= palabras.length) {
+        clearInterval(timerStream);
+        timerStream = null;
+        mostrarAcciones();
+      }
+    }, 36);
+  }
+
+  function limpiarBorrador() {
+    cancelarCountdown();
+    borradorBase = "";
+    finalesSesion = "";
+    parcialSesion = "";
+    input.value = "";
+    autoAjustarAltura();
+    if (rec) {
+      detenerReconocimiento(false);
+      if (abierto && sesionVoz && !micSilenciado && !hablando) {
+        programarReinicio(150);
       }
     }
-    hablando = false;
-    detenerContinuoTemporal();
+    actualizarUi();
+  }
 
-    const rec = new SpeechRec();
-    rec.lang = "es-AR";
-    rec.continuous = false;
-    rec.interimResults = true;
-    let textoFinal = "";
+  function enviarMensaje(textoCrudo) {
+    if (enviando) return;
+    const limpio = String(textoCrudo !== undefined ? textoCrudo : input.value).trim();
+    if (!limpio) return;
+    if (typeof usuarioActivo === "undefined" || !usuarioActivo) return;
 
-    rec.onstart = () => {
-      grabandoUnico = true;
-      actualizarEstadoUi();
-    };
+    enviando = true;
+    cancelarCountdown();
+    clearInterval(timerStream);
+    detenerReconocimiento(false);
+    borradorBase = "";
+    finalesSesion = "";
+    parcialSesion = "";
+    input.value = "";
+    autoAjustarAltura();
 
-    rec.onresult = (event) => {
-      let parcial = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const chunk = String(event.results[i][0].transcript || "");
-        if (event.results[i].isFinal) textoFinal += ` ${chunk}`;
-        else parcial += chunk;
-      }
-      input.value = `${textoFinal} ${parcial}`.trim();
-    };
+    agregarBurbuja("user", limpio);
+    const respuesta = procesarComando(limpio);
+    agregarBurbuja("bot", respuesta.texto, respuesta.acciones, true);
+    actualizarUi();
+    hablar(respuesta.texto);
+    enviando = false;
+  }
 
-    rec.onerror = (event) => {
-      grabandoUnico = false;
-      recUnico = null;
-      actualizarEstadoUi();
-      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-        agregarBurbuja("bot", "Permití el acceso al micrófono desde el ícono del candado en la barra de direcciones.");
-      } else if (event.error !== "no-speech" && event.error !== "aborted") {
-        agregarBurbuja("bot", "No pude captar bien el audio. Probá hablar un poco más cerca.");
-      }
-      if (escuchaContinua) programarReinicioContinuo(400);
-    };
-
-    rec.onend = () => {
-      grabandoUnico = false;
-      recUnico = null;
-      actualizarEstadoUi();
-      const enviar = (textoFinal || input.value).trim();
-      if (enviar) enviarComando(enviar);
-      else if (escuchaContinua) programarReinicioContinuo(400);
-    };
-
-    recUnico = rec;
-    try {
-      rec.start();
-    } catch {
-      grabandoUnico = false;
-      recUnico = null;
-      actualizarEstadoUi();
+  function activarMic() {
+    if (!SpeechRec) {
+      agregarBurbuja("bot", "Este navegador no admite reconocimiento de voz continuo. Probá en Chrome o Edge, o escribime abajo.");
+      return;
     }
+    detenerHabla();
+    sesionVoz = true;
+    micSilenciado = false;
+    borradorBase = input.value.trim();
+    finalesSesion = "";
+    parcialSesion = "";
+    iniciarReconocimiento();
+    actualizarUi();
+  }
+
+  function silenciarMic() {
+    micSilenciado = true;
+    cancelarCountdown();
+    detenerReconocimiento(true);
+    actualizarUi();
+  }
+
+  function alternarMic() {
+    if (hablando) {
+      activarMic();
+      return;
+    }
+    if (!sesionVoz || micSilenciado) activarMic();
+    else silenciarMic();
+  }
+
+  function abrirOverlay() {
+    abierto = true;
+    overlay.hidden = false;
+    actualizarUi();
+    messagesBox.scrollTop = messagesBox.scrollHeight;
+  }
+
+  function cerrarOverlay() {
+    abierto = false;
+    overlay.hidden = true;
+    cancelarCountdown();
+    detenerHabla();
+    clearInterval(timerStream);
+    detenerReconocimiento(true);
+    sesionVoz = false;
+    micSilenciado = false;
+    actualizarUi();
   }
 
   fab.addEventListener("click", () => {
-    if (panelAbierto) cerrarPanel();
-    else abrirPanel();
+    if (abierto) cerrarOverlay();
+    else abrirOverlay();
   });
 
-  btnCerrar.addEventListener("click", cerrarPanel);
-  btnMic.addEventListener("click", iniciarGrabacionUnica);
+  btnCerrar.addEventListener("click", cerrarOverlay);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) cerrarOverlay();
+  });
+
+  orbBtn.addEventListener("click", alternarMic);
+  btnMic.addEventListener("click", alternarMic);
+  btnClear.addEventListener("click", limpiarBorrador);
+
+  btnModoEnvio.addEventListener("click", () => {
+    const idx = MODOS_ENVIO.findIndex((m) => m.id === prefs.modoEnvio);
+    prefs.modoEnvio = MODOS_ENVIO[(idx + 1) % MODOS_ENVIO.length].id;
+    guardarPrefs();
+    cancelarCountdown();
+    if (modoActual().ms > 0 && sesionVoz && !micSilenciado && !hablando && input.value.trim()) {
+      reprogramarCountdown();
+    }
+    actualizarUi();
+  });
 
   btnVoz.addEventListener("click", () => {
     prefs.vozSalida = !prefs.vozSalida;
     guardarPrefs();
-    if (!prefs.vozSalida && "speechSynthesis" in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        hablando = false;
-      }
-      hablando = false;
+    if (!prefs.vozSalida) {
+      detenerHabla();
+      if (abierto && sesionVoz && !micSilenciado) programarReinicio(220);
     }
-    actualizarEstadoUi();
+    actualizarUi();
   });
 
-  btnWake.addEventListener("click", () => {
-    if (!SpeechRec) {
-      agregarBurbuja("bot", "La escucha continua funciona en Chrome y Edge.");
-      return;
+  input.addEventListener("input", () => {
+    autoAjustarAltura();
+    borradorBase = input.value;
+    finalesSesion = "";
+    parcialSesion = "";
+    if (rec) {
+      detenerReconocimiento(false);
+      clearTimeout(timerReciclarEdicion);
+      timerReciclarEdicion = setTimeout(() => {
+        if (abierto && sesionVoz && !micSilenciado && !hablando) {
+          borradorBase = input.value.trim();
+          iniciarReconocimiento();
+        }
+      }, 900);
     }
-    escuchaContinua = !escuchaContinua;
-    if (escuchaContinua) {
-      iniciarContinuo();
-      agregarBurbuja("bot", "Escucha activa: decí «Charlie» seguido de tu pedido mientras esta pestaña esté abierta.");
-    } else {
-      detenerContinuoTemporal();
-      agregarBurbuja("bot", "Desactivé la escucha continua.");
+    reprogramarCountdown();
+    actualizarUi();
+  });
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      enviarMensaje(input.value);
     }
-    actualizarEstadoUi();
   });
 
   form.addEventListener("submit", (e) => {
     e.preventDefault();
-    enviarComando(input.value);
+    enviarMensaje(input.value);
   });
 
-  agregarBurbuja("bot", "Hola, soy Charlie. Podés hablarme o escribirme para crear tareas diarias, proyectos y notas organizadas.");
-  actualizarEstadoUi();
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && abierto) cerrarOverlay();
+  });
+
+  agregarBurbuja("bot", "Hola, soy Charlie. Tocá el orbe para hablar en charla continua: podés hacer pausas sin que se corte y mandarlo cuando termines, o cambiar arriba a envío automático de 4 o 6 segundos.");
+  actualizarUi();
 })();
