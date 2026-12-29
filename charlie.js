@@ -1,0 +1,1006 @@
+(function () {
+  const CHARLIE_PREFS_KEY = "mi_agenda_charlie_prefs_v1";
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  const DIAS_MAP = {
+    domingo: 0,
+    lunes: 1,
+    martes: 2,
+    miercoles: 3,
+    jueves: 4,
+    viernes: 5,
+    sabado: 6
+  };
+
+  let prefs = { vozSalida: true };
+  try {
+    const raw = localStorage.getItem(CHARLIE_PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed.vozSalida === "boolean") prefs.vozSalida = parsed.vozSalida;
+    }
+  } catch {
+    prefs = { vozSalida: true };
+  }
+
+  let panelAbierto = false;
+  let grabandoUnico = false;
+  let escuchaContinua = false;
+  let hablando = false;
+  let recUnico = null;
+  let recContinuo = null;
+  let timerReinicio = null;
+  let timerHabla = null;
+  let vocesCargadas = [];
+
+  function guardarPrefs() {
+    try {
+      localStorage.setItem(CHARLIE_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      return;
+    }
+  }
+
+  function crearSvg(paths, viewBox) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", viewBox || "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    for (const def of paths) {
+      const node = document.createElementNS(ns, def.tag);
+      for (const [k, v] of Object.entries(def.attrs)) node.setAttribute(k, v);
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function quitarTildes(texto) {
+    return String(texto || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  }
+
+  function capitalizar(texto) {
+    const limpio = String(texto || "").trim();
+    if (!limpio) return "";
+    return limpio.charAt(0).toUpperCase() + limpio.slice(1);
+  }
+
+  function mejorarRedaccion(texto) {
+    let out = String(texto || "").trim().replace(/\s+/g, " ");
+    const reemplazos = [
+      [/\bdia\b/gi, "día"],
+      [/\bdias\b/gi, "días"],
+      [/\bmas\b/gi, "más"],
+      [/\bmanana\b/gi, "mañana"],
+      [/\bdespues\b/gi, "después"],
+      [/\btambien\b/gi, "también"],
+      [/\btodavia\b/gi, "todavía"],
+      [/\bfacil\b/gi, "fácil"],
+      [/\brapido\b/gi, "rápido"],
+      [/\bdificil\b/gi, "difícil"],
+      [/\bultimo\b/gi, "último"],
+      [/\bultima\b/gi, "última"],
+      [/\bproximo\b/gi, "próximo"],
+      [/\bproxima\b/gi, "próxima"],
+      [/\bpagina\b/gi, "página"],
+      [/\bcodigo\b/gi, "código"],
+      [/\bcalculo\b/gi, "cálculo"],
+      [/\bfisica\b/gi, "física"],
+      [/\bnumero\b/gi, "número"],
+      [/\baqui\b/gi, "aquí"],
+      [/\bademas\b/gi, "además"],
+      [/\bya\s+este\b/gi, "ya esté"]
+    ];
+    for (const [re, rep] of reemplazos) {
+      out = out.replace(re, (m) => {
+        if (m.charAt(0) === m.charAt(0).toUpperCase() && m.charAt(0) !== m.charAt(0).toLowerCase()) {
+          return rep.charAt(0).toUpperCase() + rep.slice(1);
+        }
+        return rep;
+      });
+    }
+    out = out.replace(/^[,;:\s-]+/, "").replace(/[,;:\s-]+$/, "");
+    out = capitalizar(out);
+    if (out && !/[.!?]$/.test(out)) out += ".";
+    return out;
+  }
+
+  function quitarSlicePorMatch(original, match) {
+    const inicio = match.index;
+    const fin = inicio + match[0].length;
+    return `${original.slice(0, inicio)} ${original.slice(fin)}`.replace(/\s+/g, " ").trim();
+  }
+
+  function proximoDiaSemana(nombreNorm) {
+    const objetivo = DIAS_MAP[nombreNorm];
+    if (objetivo === undefined) return hoyClave;
+    const d = parseFecha(hoyClave);
+    let diff = (objetivo - d.getDay() + 7) % 7;
+    if (diff === 0) diff = 7;
+    return sumarDias(hoyClave, diff);
+  }
+
+  function detectarCategoria(texto) {
+    const norm = quitarTildes(texto).toLowerCase();
+    if (/\b(facultad|facu|clase|examen|parcial|final|estudi|calculo|fisica|algoritmo|algebra|java|sql|ingles|materia|tp|practico)\b/.test(norm)) {
+      return "Facultad";
+    }
+    if (/\b(trabajo|cliente|reunion|oficina|jefe|entrega|factura|presupuesto|sueldo)\b/.test(norm)) {
+      return "Trabajo";
+    }
+    if (/\b(proyecto|app|pagina|web|github|codigo|program|disen|blender|sistema|vitz|asistente)\b/.test(norm)) {
+      return "Proyecto";
+    }
+    if (/\b(cama|pieza|cuarto|limpi|bano|casa|cocin|gym|gimnasio|ejercicio|correr|futbol|medico|dentista|comprar|compras|ropa|dormir|lavar|patio)\b/.test(norm)) {
+      return "Personal";
+    }
+    return "General";
+  }
+
+  function detectarTipoProyecto(texto) {
+    const norm = quitarTildes(texto).toLowerCase();
+    if (/\b(codigo|program|script|js|html|css|php|sql|java|python|bug|web|app|api)\b/.test(norm)) return "Código";
+    if (/\b(estudi|examen|parcial|calculo|fisica|clase|apunte|ingles|facultad)\b/.test(norm)) return "Estudio";
+    return "Proyecto";
+  }
+
+  function limpiarWakeWord(texto) {
+    const base = String(texto || "").trim().normalize("NFC");
+    const norm = quitarTildes(base).toLowerCase();
+    const m = norm.match(/^(?:(?:che|hola|oye|hey|ok|buenas)\s+)?(?:charl(?:ie|y|i|e)|chali)(?:\s*[,.:;!?-]\s*|\s+)?/i);
+    if (!m) return base;
+    return base.slice(m[0].length).trim();
+  }
+
+  function separarNota(texto) {
+    const base = String(texto || "").trim().normalize("NFC");
+    const norm = quitarTildes(base).toLowerCase();
+
+    const p1 = /(?:\s+y\s+|\s*[,;.]\s*)(?:(?:me\s+)?(?:puedes?|podes|quiero\s+que(?:\s+me)?)\s+)?(?:pon(?:er(?:me|lo|la)?|e)|agreg(?:a|ar|ues)|anot(?:a|ar|es)|guard(?:a|ar|es)|dej(?:a|ar|es)|escrib(?:i|ir|as)|coloc(?:a|ar|ques))?\s*(?:en\s+(?:las?\s+)?notas?|una?\s+nota(?:\s+que\s+diga)?|notas?\s*:)\s*(?:que\s+|diciendo\s+que\s+|diciendo\s+|sobre\s+|:\s*)?/i;
+    const m1 = norm.match(p1);
+    if (m1) {
+      return {
+        principal: base.slice(0, m1.index).trim(),
+        nota: base.slice(m1.index + m1[0].length).trim()
+      };
+    }
+
+    const p2 = /(?:\s+y\s+|\s*[,;.]\s*)(?:anot(?:a|ar)|apunt(?:a|ar)|dej(?:a|ar)\s+escrito)\s+(?:que\s+)?/i;
+    const m2 = norm.match(p2);
+    if (m2) {
+      return {
+        principal: base.slice(0, m2.index).trim(),
+        nota: base.slice(m2.index + m2[0].length).trim()
+      };
+    }
+
+    return { principal: base, nota: "" };
+  }
+
+  function extraerHora(texto) {
+    let base = texto;
+    let hora = "08:00";
+    const norm = quitarTildes(base).toLowerCase();
+    const m = norm.match(/\ba\s+las?\s+(\d{1,2})(?::(\d{2})|\s+y\s+(media|cuarto))?(?:\s+de\s+la\s+(manana|tarde|noche)|\s*(am|pm))?\b/i);
+    if (m) {
+      let h = parseInt(m[1], 10);
+      const min = m[2] ? parseInt(m[2], 10) : m[3] === "media" ? 30 : m[3] === "cuarto" ? 15 : 0;
+      const periodo = (m[4] || m[5] || "").toLowerCase();
+      if ((periodo === "noche" || periodo === "am") && h === 12) h = 0;
+      else if ((periodo === "tarde" || periodo === "noche" || periodo === "pm") && h >= 1 && h <= 11) h += 12;
+      if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+        hora = `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+        base = quitarSlicePorMatch(base, m);
+      }
+    }
+    return { texto: base, hora };
+  }
+
+  function extraerFechasYRecurrencia(texto) {
+    let base = texto;
+    let esDiaria = false;
+    let modo = "solo";
+    let inicio = hoyClave;
+    let fin = "";
+
+    const reDiaria = /(?:para\s+|por\s+)?(?:todos?\s+los?\s+dias|cada\s+dia|diariamente|de\s+forma\s+diaria|diaria(?:s)?)\b/i;
+    let m = quitarTildes(base).toLowerCase().match(reDiaria);
+    if (m) {
+      esDiaria = true;
+      modo = "rango";
+      base = quitarSlicePorMatch(base, m);
+    }
+
+    m = quitarTildes(base).toLowerCase().match(/(?:a\s+partir\s+de|desde)\s+manana\b/i);
+    if (m) {
+      inicio = sumarDias(hoyClave, 1);
+      base = quitarSlicePorMatch(base, m);
+    }
+
+    m = quitarTildes(base).toLowerCase().match(/(?:por|durante)\s+(\d{1,3})\s+(dias?|semanas?)\b/i);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      const dias = m[2].startsWith("semana") ? n * 7 : n;
+      modo = "rango";
+      fin = sumarDias(inicio, Math.max(0, dias - 1));
+      base = quitarSlicePorMatch(base, m);
+    }
+
+    m = quitarTildes(base).toLowerCase().match(/hasta\s+(?:el\s+)?(lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b/i);
+    if (m) {
+      modo = "rango";
+      fin = proximoDiaSemana(m[1]);
+      base = quitarSlicePorMatch(base, m);
+    }
+
+    m = quitarTildes(base).toLowerCase().match(/(?:para\s+)?pasado\s+manana\b/i);
+    if (m) {
+      inicio = sumarDias(hoyClave, 2);
+      base = quitarSlicePorMatch(base, m);
+    } else {
+      m = quitarTildes(base).toLowerCase().match(/(?:para\s+)?manana\b/i);
+      if (m) {
+        inicio = sumarDias(hoyClave, 1);
+        base = quitarSlicePorMatch(base, m);
+      } else {
+        m = quitarTildes(base).toLowerCase().match(/(?:para\s+)?hoy\b/i);
+        if (m) {
+          inicio = hoyClave;
+          base = quitarSlicePorMatch(base, m);
+        } else {
+          m = quitarTildes(base).toLowerCase().match(/(?:para\s+)?el\s+(lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b/i);
+          if (m) {
+            inicio = proximoDiaSemana(m[1]);
+            base = quitarSlicePorMatch(base, m);
+          }
+        }
+      }
+    }
+
+    if (esDiaria) fin = sumarDias(inicio, 365);
+    else if (modo === "solo") fin = inicio;
+    else if (!fin || fin < inicio) fin = inicio;
+
+    return { texto: base, esDiaria, modo, inicio, fin };
+  }
+
+  function limpiarTitulo(texto, esProyecto) {
+    let base = String(texto || "").trim();
+    const prefijos = [
+      /^quiero\s+que\s+/i,
+      /^necesito\s+que\s+/i,
+      /^me\s+gustar[ií]a\s+que\s+/i,
+      /^(?:pod[eé]s|puedes|podr[ií]as)\s+/i,
+      /^por\s+favor\s+/i,
+      /^me\s+/i,
+      /^(?:elabores|elaborame|elabor[aá]|elaborar|crees|creame|cre[aá]|crear|agregues|agregame|agreg[aá]|agregar|armes|armame|arm[aá]|armar|hagas|haceme|pongas|poneme|a[nñ]adas|a[nñ]adime|a[nñ]ad[ií]|a[nñ]adir|programes|programame|program[aá]|programar|registres|registrame|registr[aá]|registrar|recordame|record[aá]|recu[eé]rdame|recuerda|tengo\s+que|hay\s+que)\s+/i,
+      esProyecto
+        ? /^(?:un|una|el|la|un\s+nuevo|una\s+nueva)\s+(?:proyecto|avance|elaborado)\s+/i
+        : /^(?:un|una|el|la|un\s+nuevo|una\s+nueva)\s+(?:tarea|actividad|recordatorio|h[aá]bito|rutina)\s+/i,
+      esProyecto
+        ? /^(?:proyecto|avance|elaborado)\s+/i
+        : /^(?:tarea|actividad|recordatorio|h[aá]bito|rutina)\s+/i,
+      /^(?:que\s+sea|que\s+se\s+llame|llamad[oa]|titulad[oa]|de\s+t[ií]tulo|para|de|con|en\s+elaborado|en\s+proyectos?)\s+/i
+    ];
+
+    for (let i = 0; i < 10; i++) {
+      let cambio = false;
+      for (const re of prefijos) {
+        if (re.test(base)) {
+          base = base.replace(re, "").trim();
+          cambio = true;
+        }
+      }
+      if (!cambio) break;
+    }
+
+    base = base.replace(/^[,;:\s-]+/, "").replace(/(?:\s+(?:y|para|de|en|con))?\s*[,;:.!?-]*$/i, "").trim();
+    return capitalizar(base).slice(0, 120);
+  }
+
+  function agregarLineaNota(clave, linea) {
+    const actual = (datos.notas[clave] || "").trim();
+    datos.notas[clave] = actual ? `${actual}\n${linea}` : linea;
+  }
+
+  function guardarNotaElaborada(textoNota, tituloContexto, fechaBase) {
+    const limpio = String(textoNota || "").trim().normalize("NFC");
+    if (!limpio) return { guardoHoy: false, guardoManana: false };
+
+    const norm = quitarTildes(limpio).toLowerCase();
+    const reSplit = /(?:,?\s*\b(?:pero|aunque|y|para)\b\s+)?(?:que\s+)?\b(al\s+otro\s+dia|al\s+dia\s+siguiente|manana)\b\s*(?:,?\s*(?:cuando|despues\s+de|una\s+vez)\s+[^,.]*?\s+)?(?:(?:que\s+)?(?:ya\s+)?(?:se\s+)?(?:hayas?|hagas?|hice|hecho|termines?|terminado|completes?|completado)\s*)*/i;
+    const m = norm.match(reSplit);
+
+    if (m && m.index > 3) {
+      const parteBase = limpio.slice(0, m.index).trim();
+      let parteSiguiente = limpio.slice(m.index + m[0].length).trim().replace(/^que\s+/i, "");
+      if (m[0].toLowerCase().includes("ya ") && !/^ya\s+/i.test(parteSiguiente)) {
+        parteSiguiente = `ya ${parteSiguiente}`;
+      }
+
+      const claveSig = sumarDias(fechaBase, 1);
+      if (parteBase) {
+        const lineaBase = tituloContexto
+          ? `• ${tituloContexto}: ${mejorarRedaccion(parteBase)}`
+          : `• ${mejorarRedaccion(parteBase)}`;
+        agregarLineaNota(fechaBase, lineaBase);
+      }
+      if (parteSiguiente) {
+        const lineaSig = tituloContexto
+          ? `• ${tituloContexto} (seguimiento): ${mejorarRedaccion(parteSiguiente)}`
+          : `• Seguimiento: ${mejorarRedaccion(parteSiguiente)}`;
+        agregarLineaNota(claveSig, lineaSig);
+      }
+      return { guardoHoy: Boolean(parteBase), guardoManana: Boolean(parteSiguiente) };
+    }
+
+    const linea = tituloContexto
+      ? `• ${tituloContexto}: ${mejorarRedaccion(limpio)}`
+      : `• ${mejorarRedaccion(limpio)}`;
+    agregarLineaNota(fechaBase, linea);
+    return { guardoHoy: true, guardoManana: false };
+  }
+
+  function procesarComando(entradaOriginal) {
+    const sinWake = limpiarWakeWord(entradaOriginal);
+    if (!sinWake) {
+      return {
+        texto: "Acá estoy. Decime qué tarea, proyecto o nota querés que arme.",
+        acciones: []
+      };
+    }
+
+    const normTotal = quitarTildes(sinWake).toLowerCase();
+
+    if (/\b(abr[ií]|mostrar|ver|ir\s+a)\s+(el\s+)?calendario\b/.test(normTotal)) {
+      cambiarVista("calendario");
+      return { texto: "Listo, abrí la vista de Calendario.", acciones: [] };
+    }
+    if (/\b(abr[ií]|mostrar|ver|ir\s+a)\s+(el\s+)?historial\b/.test(normTotal)) {
+      cambiarVista("historial");
+      return { texto: "Listo, abrí el Historial.", acciones: [] };
+    }
+    if (/\b(abr[ií]|mostrar|ver|ir\s+a)\s+(la\s+vista\s+de\s+)?hoy\b/.test(normTotal)) {
+      fechaSeleccionada = hoyClave;
+      cambiarVista("hoy");
+      return { texto: "Listo, volviste a la vista de Hoy.", acciones: [] };
+    }
+
+    if (/\b(que\s+tengo|mis\s+tareas|resumen|pendientes|cuantas\s+tareas)\b/.test(normTotal)) {
+      const esManana = /\bmanana\b/.test(normTotal);
+      const clave = esManana ? sumarDias(hoyClave, 1) : hoyClave;
+      const etiqueta = esManana ? "mañana" : "hoy";
+      const tareas = obtenerTareasDia(clave);
+      const pend = tareas.filter((t) => !estaHecha(t.id, clave));
+      const nota = (datos.notas[clave] || "").trim();
+      const elab = obtenerElabDia(clave);
+
+      if (tareas.length === 0 && !nota && elab.length === 0) {
+        return {
+          texto: `Para ${etiqueta} no tenés tareas, proyectos ni notas cargadas todavía.`,
+          acciones: []
+        };
+      }
+
+      const partes = [];
+      if (tareas.length > 0) {
+        const nombres = pend.slice(0, 4).map((t) => `• ${t.hora} — ${t.texto}`).join("\n");
+        partes.push(`Para ${etiqueta} tenés ${pend.length} pendiente${pend.length === 1 ? "" : "s"} de ${tareas.length}:\n${nombres || "Todas completadas."}`);
+      }
+      if (elab.length > 0) partes.push(`Proyectos o avances vinculados: ${elab.length}.`);
+      if (nota) partes.push("Además ya tenés una nota guardada para ese día.");
+
+      return {
+        texto: partes.join("\n\n"),
+        acciones: [{ label: esManana ? "Ver en calendario" : "Ir a Hoy", fn: () => {
+          if (esManana) {
+            inspFecha = clave;
+            cambiarVista("calendario");
+          } else {
+            fechaSeleccionada = hoyClave;
+            cambiarVista("hoy");
+          }
+        } }]
+      };
+    }
+
+    if (/^(?:complet[aá]|marc[aá](?:\s+como\s+hech[oa])?|termin[eé]|ya\s+hice)\b/.test(normTotal)) {
+      const consulta = normTotal
+        .replace(/^(?:complet[aá]|marc[aá](?:\s+como\s+hech[oa])?|termin[eé]|ya\s+hice)\s+/, "")
+        .replace(/^(?:la\s+|el\s+)?(?:tarea|actividad)\s+/, "")
+        .trim();
+      const palabras = consulta.split(/\s+/).filter((p) => p.length >= 3);
+      const tareasHoy = obtenerTareasDia(hoyClave);
+      let mejor = null;
+      let mejorScore = 0;
+
+      for (const t of tareasHoy) {
+        const tNorm = quitarTildes(t.texto).toLowerCase();
+        const score = palabras.filter((p) => tNorm.includes(p)).length;
+        if (score > mejorScore) {
+          mejorScore = score;
+          mejor = t;
+        }
+      }
+
+      if (!mejor || mejorScore === 0) {
+        return {
+          texto: "No encontré una tarea con ese nombre en el día de hoy.",
+          acciones: []
+        };
+      }
+
+      if (!estaHecha(mejor.id, hoyClave)) {
+        alternarHecha(mejor.id, hoyClave);
+      }
+      return {
+        texto: `Marqué como hecha «${mejor.texto}».`,
+        acciones: []
+      };
+    }
+
+    const { principal, nota } = separarNota(sinWake);
+    const normPrin = quitarTildes(principal).toLowerCase();
+
+    const soloNotaMatch = normPrin.match(/^(?:quiero\s+que\s+(?:me\s+)?)?(?:anot[aá]|agreg[aá]|pon[eé]|escrib[ií]|guard[aá]|dej[aá])?\s*(?:en\s+(?:las?\s+)?notas?|una?\s+nota|nota)\s*(?:que\s+|diciendo\s+que\s+|:\s*)?([\s\S]*)$/i);
+    if (!nota && soloNotaMatch && /^(?:anot|agreg.*nota|pon.*nota|escrib.*nota|guard.*nota|dej.*nota|en\s+las?\s+notas?|una?\s+nota|nota\s*:)/.test(normPrin)) {
+      const f = extraerFechasYRecurrencia(principal);
+      const rawNota = f.texto
+        .replace(/^(?:quiero\s+que\s+(?:me\s+)?)?(?:anot[aá]|agreg[aá]|pon[eé]|escrib[ií]|guard[aá]|dej[aá])?\s*(?:en\s+(?:las?\s+)?notas?|una?\s+nota|nota)\s*(?:que\s+|diciendo\s+que\s+|:\s*)?/i, "")
+        .trim();
+      if (!rawNota) {
+        return { texto: "Decime qué texto querés guardar en la nota.", acciones: [] };
+      }
+      const resNota = guardarNotaElaborada(rawNota, "", f.inicio);
+      guardarDatos();
+      renderizarTodo();
+      const donde = resNota.guardoHoy && resNota.guardoManana
+        ? "hoy y mañana"
+        : resNota.guardoManana ? "mañana" : formatearFechaCorta(f.inicio);
+      return {
+        texto: `Guardé la nota elaborada en ${donde}.`,
+        acciones: [{ label: "Ver Hoy", fn: () => { fechaSeleccionada = hoyClave; cambiarVista("hoy"); } }]
+      };
+    }
+
+    const esProyecto = /\b(proyecto|avance|elaborado)\b/.test(normPrin);
+    if (esProyecto) {
+      let cuerpo = principal;
+      let detalleExtra = "";
+      const normBody = quitarTildes(cuerpo).toLowerCase();
+      const mDet = normBody.match(/(?:\s+con\s+(?:el\s+)?detalle\s+|\s+detalle\s*:|\s+descripci[oó]n\s*:|\s+que\s+incluya\s+)/i);
+      if (mDet) {
+        detalleExtra = mejorarRedaccion(cuerpo.slice(mDet.index + mDet[0].length));
+        cuerpo = cuerpo.slice(0, mDet.index).trim();
+      }
+
+      const fechas = extraerFechasYRecurrencia(cuerpo);
+      const titulo = limpiarTitulo(fechas.texto, true);
+      if (!titulo) {
+        return { texto: "Decime el nombre del proyecto o avance que querés registrar.", acciones: [] };
+      }
+
+      const tipo = detectarTipoProyecto(`${titulo} ${detalleExtra}`);
+      const finFinal = fechas.modo === "rango" ? fechas.fin : "";
+      const detalleFinal = [detalleExtra, nota ? mejorarRedaccion(nota) : ""].filter(Boolean).join("\n");
+
+      datos.elaborados.unshift({
+        id: crearId("e"),
+        texto: titulo,
+        tipo,
+        inicio: fechas.inicio,
+        fin: finFinal,
+        detalle: detalleFinal,
+        completado: false
+      });
+
+      if (nota) {
+        guardarNotaElaborada(nota, titulo, fechas.inicio);
+      }
+
+      guardarDatos();
+      renderizarTodo();
+
+      const resp = [
+        `Registré el avance «${titulo}» (${tipo})`,
+        finFinal ? `del ${formatearFechaCorta(fechas.inicio)} al ${formatearFechaCorta(finFinal)}.` : `para el ${formatearFechaCorta(fechas.inicio)}.`
+      ].join(" ");
+      return {
+        texto: nota ? `${resp}\nTambién guardé tu observación en las notas.` : resp,
+        acciones: [{ label: "Ver en Hoy", fn: () => { fechaSeleccionada = fechas.inicio; cambiarVista("hoy"); } }]
+      };
+    }
+
+    const tieneIntencionTarea = /\b(tarea|actividad|recorda|elabora|elabores|crea|crees|agrega|agregues|arma|armes|programa|hagas|haceme|poneme|anadi|tengo\s+que|hay\s+que|todos?\s+los?\s+dias|cada\s+dia|diariamente|manana|hoy)\b/.test(normPrin);
+    if (tieneIntencionTarea || nota) {
+      const conHora = extraerHora(principal);
+      const fechas = extraerFechasYRecurrencia(conHora.texto);
+      const titulo = limpiarTitulo(fechas.texto, false);
+
+      if (!titulo && nota) {
+        const resNota = guardarNotaElaborada(nota, "", fechas.inicio);
+        guardarDatos();
+        renderizarTodo();
+        const donde = resNota.guardoHoy && resNota.guardoManana ? "hoy y mañana" : formatearFechaCorta(fechas.inicio);
+        return { texto: `Guardé tu nota en ${donde}.`, acciones: [] };
+      }
+
+      if (!titulo) {
+        return { texto: "No alcancé a captar el nombre de la tarea. Probá decir por ejemplo: «creá una tarea para mañana estudiar física».", acciones: [] };
+      }
+
+      const categoria = detectarCategoria(titulo);
+      datos.tareas.push({
+        id: crearId("t"),
+        texto: titulo,
+        hora: conHora.hora,
+        modo: fechas.modo,
+        categoria,
+        inicio: fechas.inicio,
+        fin: fechas.fin
+      });
+
+      let notaResumen = "";
+      if (nota) {
+        const resNota = guardarNotaElaborada(nota, titulo, fechas.inicio);
+        if (resNota.guardoHoy && resNota.guardoManana) {
+          notaResumen = `\nNotas: guardé la observación inicial en ${formatearFechaCorta(fechas.inicio)} y el seguimiento en ${formatearFechaCorta(sumarDias(fechas.inicio, 1))}.`;
+        } else if (resNota.guardoManana) {
+          notaResumen = `\nNotas: guardé el seguimiento en ${formatearFechaCorta(sumarDias(fechas.inicio, 1))}.`;
+        } else if (resNota.guardoHoy) {
+          notaResumen = `\nNotas: guardé tu nota elaborada en ${formatearFechaCorta(fechas.inicio)}.`;
+        }
+      }
+
+      guardarDatos();
+      renderizarTodo();
+
+      let alcance = `el ${formatearFechaCorta(fechas.inicio)}`;
+      if (fechas.esDiaria) alcance = "todos los días (marcable por fecha)";
+      else if (fechas.modo === "rango") alcance = `del ${formatearFechaCorta(fechas.inicio)} al ${formatearFechaCorta(fechas.fin)}`;
+
+      return {
+        texto: `Listo, creé la tarea «${titulo}» (${categoria}) para ${alcance} a las ${conHora.hora}.${notaResumen}`,
+        acciones: [
+          { label: "Ver Hoy", fn: () => { fechaSeleccionada = fechas.inicio; cambiarVista("hoy"); } },
+          { label: "Ver calendario", fn: () => { inspFecha = fechas.inicio; cambiarVista("calendario"); } }
+        ]
+      };
+    }
+
+    return {
+      texto: "Te escucho. Podés pedirme que cree una tarea (incluso para todos los días), un proyecto o avance, que anote una mejora en notas o que te diga qué tenés hoy.",
+      acciones: []
+    };
+  }
+
+  function cargarVoces() {
+    if (!("speechSynthesis" in window)) return;
+    vocesCargadas = window.speechSynthesis.getVoices();
+  }
+
+  if ("speechSynthesis" in window) {
+    cargarVoces();
+    window.speechSynthesis.onvoiceschanged = cargarVoces;
+  }
+
+  function hablar(texto, onFin) {
+    if (!prefs.vozSalida || !("speechSynthesis" in window)) {
+      if (onFin) onFin();
+      return;
+    }
+
+    const limpio = String(texto || "")
+      .replace(/[«»•]/g, "")
+      .replace(/\n+/g, ". ")
+      .slice(0, 380);
+
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      if (onFin) onFin();
+      return;
+    }
+
+    hablando = true;
+    detenerContinuoTemporal();
+    actualizarEstadoUi();
+
+    const utter = new SpeechSynthesisUtterance(limpio);
+    utter.lang = "es-ES";
+    utter.rate = 1.03;
+    const voz = vocesCargadas.find((v) => /^es-(AR|PY|UY|MX|US|419)/i.test(v.lang)) ||
+      vocesCargadas.find((v) => /^es/i.test(v.lang));
+    if (voz) utter.voice = voz;
+
+    let cerrado = false;
+    const finalizar = () => {
+      if (cerrado) return;
+      cerrado = true;
+      clearTimeout(timerHabla);
+      hablando = false;
+      actualizarEstadoUi();
+      if (escuchaContinua) programarReinicioContinuo(350);
+      if (onFin) onFin();
+    };
+
+    utter.onend = finalizar;
+    utter.onerror = finalizar;
+    timerHabla = setTimeout(finalizar, Math.min(18000, Math.max(4000, limpio.length * 80)));
+    window.speechSynthesis.speak(utter);
+  }
+
+  const fab = document.createElement("button");
+  fab.type = "button";
+  fab.id = "charlie-fab";
+  fab.className = "charlie-fab";
+  fab.setAttribute("aria-label", "Abrir asistente Charlie");
+
+  const fabOrb = document.createElement("span");
+  fabOrb.className = "charlie-fab-orb";
+  fabOrb.appendChild(crearSvg([
+    { tag: "path", attrs: { d: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" } },
+    { tag: "path", attrs: { d: "M19 10v2a7 7 0 0 1-14 0v-2" } },
+    { tag: "line", attrs: { x1: "12", y1: "19", x2: "12", y2: "22" } }
+  ]));
+
+  const fabLabel = document.createElement("span");
+  fabLabel.className = "charlie-fab-label";
+  fabLabel.textContent = "Charlie";
+  fab.append(fabOrb, fabLabel);
+
+  const panel = document.createElement("aside");
+  panel.id = "charlie-panel";
+  panel.className = "charlie-panel";
+  panel.hidden = true;
+
+  const head = document.createElement("div");
+  head.className = "charlie-head";
+
+  const identity = document.createElement("div");
+  identity.className = "charlie-identity";
+  const orb = document.createElement("span");
+  orb.className = "charlie-orb";
+  orb.textContent = "C";
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "charlie-title-wrap";
+  const titleEl = document.createElement("strong");
+  titleEl.textContent = "Charlie";
+  const statusEl = document.createElement("span");
+  statusEl.className = "charlie-status";
+  statusEl.textContent = "Listo para escuchar";
+  titleWrap.append(titleEl, statusEl);
+  identity.append(orb, titleWrap);
+
+  const headActions = document.createElement("div");
+  headActions.className = "charlie-head-actions";
+
+  const btnWake = document.createElement("button");
+  btnWake.type = "button";
+  btnWake.className = "charlie-icon-btn";
+  btnWake.title = "Escucha continua";
+  btnWake.textContent = "Oír";
+
+  const btnVoz = document.createElement("button");
+  btnVoz.type = "button";
+  btnVoz.className = `charlie-icon-btn${prefs.vozSalida ? " activo" : ""}`;
+  btnVoz.setAttribute("aria-label", "Activar o silenciar voz");
+  btnVoz.appendChild(crearSvg([
+    { tag: "polygon", attrs: { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" } },
+    { tag: "path", attrs: { d: "M15.54 8.46a5 5 0 0 1 0 7.07" } }
+  ]));
+
+  const btnCerrar = document.createElement("button");
+  btnCerrar.type = "button";
+  btnCerrar.className = "charlie-icon-btn";
+  btnCerrar.setAttribute("aria-label", "Cerrar Charlie");
+  btnCerrar.textContent = "×";
+
+  headActions.append(btnWake, btnVoz, btnCerrar);
+  head.append(identity, headActions);
+
+  const messagesBox = document.createElement("div");
+  messagesBox.className = "charlie-messages";
+
+  const quickRow = document.createElement("div");
+  quickRow.className = "charlie-quick-row";
+  const sugerencias = [
+    "¿Qué tengo hoy?",
+    "Abrir calendario",
+    "Ver historial"
+  ];
+  for (const s of sugerencias) {
+    const qb = document.createElement("button");
+    qb.type = "button";
+    qb.className = "charlie-quick-btn";
+    qb.textContent = s;
+    qb.addEventListener("click", () => enviarComando(s));
+    quickRow.appendChild(qb);
+  }
+
+  const form = document.createElement("form");
+  form.className = "charlie-form";
+
+  const btnMic = document.createElement("button");
+  btnMic.type = "button";
+  btnMic.className = "charlie-mic-btn";
+  btnMic.setAttribute("aria-label", "Hablar con Charlie");
+  btnMic.appendChild(crearSvg([
+    { tag: "path", attrs: { d: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" } },
+    { tag: "path", attrs: { d: "M19 10v2a7 7 0 0 1-14 0v-2" } },
+    { tag: "line", attrs: { x1: "12", y1: "19", x2: "12", y2: "22" } }
+  ]));
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "charlie-input";
+  input.placeholder = "Escribile o hablale a Charlie...";
+  input.autocomplete = "off";
+
+  const btnSend = document.createElement("button");
+  btnSend.type = "submit";
+  btnSend.className = "charlie-send-btn";
+  btnSend.setAttribute("aria-label", "Enviar mensaje");
+  btnSend.appendChild(crearSvg([
+    { tag: "path", attrs: { d: "m22 2-7 20-4-9-9-4Z" } },
+    { tag: "path", attrs: { d: "M22 2 11 13" } }
+  ]));
+
+  form.append(btnMic, input, btnSend);
+  panel.append(head, messagesBox, quickRow, form);
+  document.body.append(fab, panel);
+
+  function actualizarEstadoUi() {
+    fab.classList.toggle("escuchando", grabandoUnico || escuchaContinua);
+    orb.classList.toggle("activo", grabandoUnico || escuchaContinua || hablando);
+    btnMic.classList.toggle("grabando", grabandoUnico);
+    btnWake.classList.toggle("activo", escuchaContinua);
+    btnVoz.classList.toggle("activo", prefs.vozSalida);
+
+    if (hablando) statusEl.textContent = "Hablando...";
+    else if (grabandoUnico) statusEl.textContent = "Escuchando tu orden...";
+    else if (escuchaContinua) statusEl.textContent = "Esperando «Charlie»...";
+    else statusEl.textContent = SpeechRec ? "Listo para escuchar" : "Modo texto activo";
+  }
+
+  function agregarBurbuja(autor, texto, acciones) {
+    const bubble = document.createElement("div");
+    bubble.className = `charlie-msg ${autor}`;
+    const copy = document.createElement("div");
+    copy.textContent = texto;
+    bubble.appendChild(copy);
+
+    if (Array.isArray(acciones) && acciones.length > 0) {
+      const row = document.createElement("div");
+      row.className = "charlie-msg-actions";
+      for (const ac of acciones) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "charlie-chip-btn";
+        b.textContent = ac.label;
+        b.addEventListener("click", ac.fn);
+        row.appendChild(b);
+      }
+      bubble.appendChild(row);
+    }
+
+    messagesBox.appendChild(bubble);
+    messagesBox.scrollTop = messagesBox.scrollHeight;
+  }
+
+  function abrirPanel() {
+    panelAbierto = true;
+    panel.hidden = false;
+    input.focus();
+  }
+
+  function cerrarPanel() {
+    panelAbierto = false;
+    panel.hidden = true;
+  }
+
+  function enviarComando(texto) {
+    const limpio = String(texto || "").trim();
+    if (!limpio) return;
+    if (typeof usuarioActivo === "undefined" || !usuarioActivo) return;
+    if (!panelAbierto) abrirPanel();
+    input.value = "";
+    agregarBurbuja("user", limpio);
+    const respuesta = procesarComando(limpio);
+    agregarBurbuja("bot", respuesta.texto, respuesta.acciones);
+    hablar(respuesta.texto);
+  }
+
+  function detenerContinuoTemporal() {
+    clearTimeout(timerReinicio);
+    if (recContinuo) {
+      try {
+        recContinuo.onend = null;
+        recContinuo.stop();
+      } catch {
+        return;
+      }
+      recContinuo = null;
+    }
+  }
+
+  function programarReinicioContinuo(ms) {
+    clearTimeout(timerReinicio);
+    timerReinicio = setTimeout(() => {
+      if (escuchaContinua && !grabandoUnico && !hablando) iniciarContinuo();
+    }, ms);
+  }
+
+  function iniciarContinuo() {
+    if (!SpeechRec || !escuchaContinua || grabandoUnico || hablando) return;
+    detenerContinuoTemporal();
+
+    const rec = new SpeechRec();
+    rec.lang = "es-AR";
+    rec.continuous = true;
+    rec.interimResults = false;
+
+    rec.onresult = (event) => {
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const item = event.results[i];
+        if (!item.isFinal) continue;
+        const dicho = String(item[0].transcript || "").trim();
+        const norm = quitarTildes(dicho).toLowerCase();
+        const m = norm.match(/\b(?:charl(?:ie|y|i|e)|chali)\b/i);
+        if (m) {
+          const orden = dicho.slice(m.index).trim();
+          enviarComando(orden);
+        }
+      }
+    };
+
+    rec.onerror = (event) => {
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        escuchaContinua = false;
+        detenerContinuoTemporal();
+        actualizarEstadoUi();
+        agregarBurbuja("bot", "Necesito permiso de micrófono en el navegador para poder escucharte.");
+      }
+    };
+
+    rec.onend = () => {
+      recContinuo = null;
+      if (escuchaContinua && !grabandoUnico && !hablando) {
+        programarReinicioContinuo(350);
+      }
+    };
+
+    recContinuo = rec;
+    try {
+      rec.start();
+    } catch {
+      recContinuo = null;
+    }
+    actualizarEstadoUi();
+  }
+
+  function iniciarGrabacionUnica() {
+    if (!SpeechRec) {
+      agregarBurbuja("bot", "Este navegador no admite reconocimiento de voz. Probá en Chrome o Edge, o escribime acá.");
+      return;
+    }
+
+    if (grabandoUnico && recUnico) {
+      try {
+        recUnico.stop();
+      } catch {
+        return;
+      }
+      return;
+    }
+
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        hablando = false;
+      }
+    }
+    hablando = false;
+    detenerContinuoTemporal();
+
+    const rec = new SpeechRec();
+    rec.lang = "es-AR";
+    rec.continuous = false;
+    rec.interimResults = true;
+    let textoFinal = "";
+
+    rec.onstart = () => {
+      grabandoUnico = true;
+      actualizarEstadoUi();
+    };
+
+    rec.onresult = (event) => {
+      let parcial = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const chunk = String(event.results[i][0].transcript || "");
+        if (event.results[i].isFinal) textoFinal += ` ${chunk}`;
+        else parcial += chunk;
+      }
+      input.value = `${textoFinal} ${parcial}`.trim();
+    };
+
+    rec.onerror = (event) => {
+      grabandoUnico = false;
+      recUnico = null;
+      actualizarEstadoUi();
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        agregarBurbuja("bot", "Permití el acceso al micrófono desde el ícono del candado en la barra de direcciones.");
+      } else if (event.error !== "no-speech" && event.error !== "aborted") {
+        agregarBurbuja("bot", "No pude captar bien el audio. Probá hablar un poco más cerca.");
+      }
+      if (escuchaContinua) programarReinicioContinuo(400);
+    };
+
+    rec.onend = () => {
+      grabandoUnico = false;
+      recUnico = null;
+      actualizarEstadoUi();
+      const enviar = (textoFinal || input.value).trim();
+      if (enviar) enviarComando(enviar);
+      else if (escuchaContinua) programarReinicioContinuo(400);
+    };
+
+    recUnico = rec;
+    try {
+      rec.start();
+    } catch {
+      grabandoUnico = false;
+      recUnico = null;
+      actualizarEstadoUi();
+    }
+  }
+
+  fab.addEventListener("click", () => {
+    if (panelAbierto) cerrarPanel();
+    else abrirPanel();
+  });
+
+  btnCerrar.addEventListener("click", cerrarPanel);
+  btnMic.addEventListener("click", iniciarGrabacionUnica);
+
+  btnVoz.addEventListener("click", () => {
+    prefs.vozSalida = !prefs.vozSalida;
+    guardarPrefs();
+    if (!prefs.vozSalida && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        hablando = false;
+      }
+      hablando = false;
+    }
+    actualizarEstadoUi();
+  });
+
+  btnWake.addEventListener("click", () => {
+    if (!SpeechRec) {
+      agregarBurbuja("bot", "La escucha continua funciona en Chrome y Edge.");
+      return;
+    }
+    escuchaContinua = !escuchaContinua;
+    if (escuchaContinua) {
+      iniciarContinuo();
+      agregarBurbuja("bot", "Escucha activa: decí «Charlie» seguido de tu pedido mientras esta pestaña esté abierta.");
+    } else {
+      detenerContinuoTemporal();
+      agregarBurbuja("bot", "Desactivé la escucha continua.");
+    }
+    actualizarEstadoUi();
+  });
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    enviarComando(input.value);
+  });
+
+  agregarBurbuja("bot", "Hola, soy Charlie. Podés hablarme o escribirme para crear tareas diarias, proyectos y notas organizadas.");
+  actualizarEstadoUi();
+})();
